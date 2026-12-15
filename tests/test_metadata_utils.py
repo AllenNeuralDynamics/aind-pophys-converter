@@ -186,6 +186,45 @@ class TestLoaderContracts(unittest.TestCase):
         self.assertEqual(meta.raw_format, "tiff_stack")
         self.assertEqual(meta.instrument_id, "unknown")
 
+    def test_minimal_document_frame_layout(self) -> None:
+        """A stated frame layout reaches the converter's metadata."""
+        _write_input(
+            self.root,
+            "metadata.json",
+            {
+                **_MINIMAL_NWB_FIELDS,
+                "raw_format": "tiff_stack",
+                "planes": [{"plane_index": 0}, {"plane_index": 1}],
+                "frame_layout": {
+                    "frame_height": 10,
+                    "frame_width": 4,
+                    "strips": [
+                        {"row_start": 0, "row_stop": 4},
+                        {"row_start": 6, "row_stop": 10},
+                    ],
+                },
+                "epochs": [{"tiff_stem": "spont", "reference": True}],
+            },
+        )
+        meta = load_converter_metadata(self.root)
+        self.assertEqual(
+            [(s.fov_id, s.row_start) for s in meta.frame_layout.strips],
+            [("plane_0", 0), ("plane_1", 6)],
+        )
+
+    def test_no_frame_layout_is_none(self) -> None:
+        """Input without a layout keeps whole frames."""
+        _write_input(
+            self.root,
+            "metadata.json",
+            {
+                **_MINIMAL_NWB_FIELDS,
+                "raw_format": "tiff_stack",
+                "epochs": [{"tiff_stem": "spont", "reference": True}],
+            },
+        )
+        self.assertIsNone(load_converter_metadata(self.root).frame_layout)
+
     def test_minimal_document_missing_pipeline_fields_raises(self) -> None:
         """Missing required fields fail before any conversion."""
         _write_input(self.root, "metadata.json", {})

@@ -21,6 +21,10 @@ from aind_pophys_converter.utils.metadata_utils import (
     load_converter_metadata,
 )
 
+#: Frames read from a tiff file at a time; a 4660 x 512 int16 frame is
+#: about 4.8 MB, so a chunk stays under 0.5 GB.
+_CHUNK_FRAMES = 100
+
 
 class BergamoSettings(BaseModel):
     """Settings required to stitch Bergamo images"""
@@ -207,123 +211,181 @@ class BergamoTiffStitcher(BaseStitcher):
         with ScanImageTiffReader(str(file_path)) as reader:
             return reader.shape()[1:]
 
-    def write_bergamo(
+    def write_planes(
         self,
         epochs: dict,
-        unique_id: str,
-        image_width: int = 800,
-        image_height: int = 800,
-    ) -> Path:
-        """
-        Reads in a list of tiff files from a specified path (initialized above)
-        and converts them to a single h5 file
+        outputs: List[Tuple[Path, slice]],
+        frame_shape: Tuple[int, int],
+    ) -> Tuple[int, ...]:
+        """Write each plane of every tiff file to its own HDF5 file.
+
+        Reads each file once, ``_CHUNK_FRAMES`` frames at a time, and writes
+        each output's rows of every chunk. Every output records the same
+        epoch, trial, file and header metadata.
 
         Parameters
         ----------
         epochs : dict
-            A dictionary containg the sorted epochs
-        unique_id : str
-            Name for the output HDF5 file (without extension).
-        image_width : int, optional
-            The width of the image, by default 800
-        image_height : int, optional
-            The height of the image, by default 800
+            Epochs from :meth:`_discover_tiff_epochs`.
+        outputs : list of (Path, slice)
+            Output HDF5 path and the rows of each frame it holds.
+        frame_shape : tuple of (int, int)
+            ``(rows, columns)`` every tiff frame must have.
 
         Returns
         -------
-        Path
-            converted filepath
-        tuple
-            image shape
+        tuple of int
+            Shape of the last file read, ``(frames, rows, columns)``.
+
+        Raises
+        ------
+        ValueError
+            If a file's frames are not ``frame_shape``, or no tiff file was
+            processed.
         """
         start_time = dt.now()
-        epoch_count = 0
-        start_epoch_count = 0
-        trial_counter = 0
-        header_data = {}
-        output_filepath = self.output_dir / f"{unique_id}.h5"
-        with h5.File(output_filepath, "w") as f:
-            f.create_dataset(
-                "data",
-                (0, image_width, image_height),
-                chunks=True,
-                maxshape=(None, image_width, image_height),
-                dtype="int16",
-            )
-        # metadata dictionary that keeps track of the epoch name and the
-        # location of the epoch image in the stack
+        for path, rows in outputs:
+            plane_shape = (len(range(frame_shape[0])[rows]), frame_shape[1])
+            with h5.File(path, "w") as f:
+                f.create_dataset(
+                    "data",
+                    (0, *plane_shape),
+                    chunks=True,
+                    maxshape=(None, *plane_shape),
+                    dtype="int16",
+                )
         epoch_location = {}
         trial_locations = {}
+        header_data = {}
+        frame_count = 0
         image_shape = None
         for epoch in epochs.keys():
-            header_count = 0
+            epoch_start = frame_count
             for filename in epochs[epoch]["tiff_files"]:
                 epoch_name = "_".join(
                     os.path.basename(filename).split("_")[:-1]
                 )
-                image_data = ScanImageTiffReader(filename).data()
-                if header_count == 0:
-                    header_data[epoch_name] = ScanImageTiffReader(
-                        filename
-                    ).metadata()
-                image_shape = image_data.shape
-                frame_count = image_shape[0]
-                self.write_images(image_data, epoch_count, output_filepath)
-                epoch_count += frame_count
+                with ScanImageTiffReader(filename) as reader:
+                    image_shape = tuple(reader.shape())
+                    if image_shape[1:] != tuple(frame_shape):
+                        raise ValueError(
+                            f"{filename} has frames of shape "
+                            f"{image_shape[1:]}; expected "
+                            f"{tuple(frame_shape)}."
+                        )
+                    header_data[epoch_name] = reader.metadata()
+                    self._write_chunks(reader, outputs, frame_count)
                 trial_locations[os.path.basename(filename)] = [
-                    trial_counter,
-                    (trial_counter + frame_count) - 1,
+                    frame_count,
+                    frame_count + image_shape[0] - 1,
                 ]
-                trial_counter += frame_count
-            epoch_location[epoch_name] = [start_epoch_count, epoch_count - 1]
-            start_epoch_count = epoch_count
-        self.write_final_output(
-            output_filepath,
-            trial_locations=json.dumps(trial_locations),
-            epoch_locations=json.dumps(epoch_location),
-            epoch_filenames=json.dumps(epochs),
-            metadata=json.dumps(header_data),
-        )
+                frame_count += image_shape[0]
+            epoch_location[epoch_name] = [epoch_start, frame_count - 1]
+        for path, _ in outputs:
+            self.write_final_output(
+                path,
+                trial_locations=json.dumps(trial_locations),
+                epoch_locations=json.dumps(epoch_location),
+                epoch_filenames=json.dumps(epochs),
+                metadata=json.dumps(header_data),
+            )
         total_time = dt.now() - start_time
         logging.info("Time to cache %s seconds", total_time.total_seconds())
         if image_shape is None:
             raise ValueError("No tiff files were processed")
-        return self.output_dir / f"{unique_id}.h5", image_shape
+        return image_shape
 
-    def run_converter(self) -> Path:
+    def _write_chunks(
+        self,
+        reader: ScanImageTiffReader,
+        outputs: List[Tuple[Path, slice]],
+        first_frame: int,
+    ) -> None:
+        """Append one open tiff file's frames to every output.
+
+        Parameters
+        ----------
+        reader : ScanImageTiffReader
+            The open tiff file.
+        outputs : list of (Path, slice)
+            Output HDF5 path and the rows of each frame it holds.
+        first_frame : int
+            Index in the outputs of the file's first frame.
         """
-        Reads in a list of tiff files from a specified path (initialized above)
-        and converts them to a single h5 file. Writes relevant metadata to the
-        h5 file. The output filename is derived from the acquisition metadata.
+        n_frames = reader.shape()[0]
+        for beg in range(0, n_frames, _CHUNK_FRAMES):
+            end = min(beg + _CHUNK_FRAMES, n_frames)
+            chunk = reader.data(beg=beg, end=end)
+            for path, rows in outputs:
+                self.write_images(chunk[:, rows, :], first_frame + beg, path)
+
+    def _plane_outputs(self) -> List[Tuple[Path, slice]]:
+        """Each plane's output HDF5 path and rows of the raw frame.
+
+        Without a frame layout the input must hold one plane, which takes
+        whole frames. Creates each plane's output directory.
 
         Returns
         -------
-        Path
-            converted filepath
+        list of (Path, slice)
+            One entry per plane, in plane id order.
+
+        Raises
+        ------
+        ValueError
+            If the metadata lists no planes, or several planes without a
+            frame layout.
         """
-        if not self.metadata.fov_ids:
+        fov_ids = self.metadata.fov_ids
+        layout = self.metadata.frame_layout
+        if not fov_ids:
             raise ValueError(
                 f"No imaging planes found in {self.input_dir}; cannot "
                 "derive the Bergamo output name. Check that the "
                 "acquisition/session metadata defines an imaging FOV/plane."
             )
-        unique_id = self.metadata.fov_ids[0]
-        self.output_dir = self.output_dir / unique_id
-        self.output_dir.mkdir(exist_ok=True)
-        # Convert the file and build the final metadata structure
+        if layout is None and len(fov_ids) > 1:
+            raise ValueError(
+                f"The metadata lists {len(fov_ids)} planes but no "
+                "frame_layout saying which rows of each frame hold each "
+                "plane."
+            )
+        if layout is None:
+            planes = [(fov_ids[0], slice(None))]
+        else:
+            planes = [
+                (strip.fov_id, slice(strip.row_start, strip.row_stop))
+                for strip in layout.strips
+            ]
+        outputs = []
+        for fov_id, rows in planes:
+            plane_dir = self.output_dir / fov_id
+            plane_dir.mkdir(exist_ok=True)
+            outputs.append((plane_dir / f"{fov_id}.h5", rows))
+        return outputs
+
+    def run_converter(self) -> Tuple[Path, ...]:
+        """Convert the epochs' tiff files to one HDF5 file per plane.
+
+        Each plane is written to ``<output_dir>/<plane id>/<plane id>.h5``.
+        With a frame layout, each plane holds its rows of every frame;
+        otherwise the single plane holds whole frames.
+
+        Returns
+        -------
+        tuple of Path
+            The HDF5 files written, in plane id order.
+        """
+        outputs = self._plane_outputs()
+        layout = self.metadata.frame_layout
         epochs = self._discover_tiff_epochs()
-        shape = self._get_image_dim()
-        # metadata dictionary where the keys are the image filename and
-        # the values are the index of the order in which the image was
-        # read, which epoch it's associated with, the location of the
-        # image in the h5 stack and the image shape
-        output_filepath = self.write_bergamo(
-            epochs=epochs,
-            unique_id=unique_id,
-            image_width=shape[0],
-            image_height=shape[1],
+        frame_shape = (
+            self._get_image_dim()
+            if layout is None
+            else (layout.frame_height, layout.frame_width)
         )
-        return output_filepath
+        self.write_planes(epochs, outputs, frame_shape)
+        return tuple(path for path, _ in outputs)
 
     @classmethod
     def from_args(cls, args: List[str]) -> "BergamoTiffStitcher":

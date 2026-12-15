@@ -5,12 +5,17 @@ import os
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import h5py
 import numpy as np
 
+import tifffile
+from aind_pophys_metadata import FrameLayout, PlaneStrip
+
+from aind_pophys_converter import bergamo_stitcher
 from aind_pophys_converter.bergamo_stitcher import (
     BergamoSettings,
     BergamoTiffStitcher,
@@ -82,8 +87,6 @@ class TestBergamoTiffStitcher(unittest.TestCase):
 
     def test_run_converter_empty_planes_raises(self) -> None:
         """run_converter fails fast when metadata has no planes."""
-        from dataclasses import replace
-
         stitcher = BergamoTiffStitcher(
             self.settings,
             metadata=replace(self.metadata, fov_ids=()),
@@ -127,17 +130,23 @@ class TestBergamoTiffStitcher(unittest.TestCase):
             self.assertIn("metadata", f)
             self.assertEqual(f["data"].shape[1:], (10, 10))
 
-    def test_write_bergamo_no_frames_raises(self) -> None:
-        """write_bergamo fails fast when no frames were written."""
+    def test_write_planes_no_frames_raises(self) -> None:
+        """write_planes fails fast when no frames were written."""
         stitcher = BergamoTiffStitcher(self.settings, metadata=self.metadata)
+        outputs = [(self.output_dir / "empty.h5", slice(None))]
         with self.assertRaises(ValueError) as cm:
-            stitcher.write_bergamo(
-                epochs={},
-                unique_id="empty",
-                image_width=10,
-                image_height=10,
-            )
+            stitcher.write_planes({}, outputs, (10, 10))
         self.assertIn("No tiff files were processed", str(cm.exception))
+
+    def test_several_planes_without_layout_raises(self) -> None:
+        """A multi-plane input must say where each plane sits."""
+        stitcher = BergamoTiffStitcher(
+            self.settings,
+            metadata=replace(self.metadata, fov_ids=("VISp_0", "VISp_1")),
+        )
+        with self.assertRaises(ValueError) as cm:
+            stitcher.run_converter()
+        self.assertIn("frame_layout", str(cm.exception))
 
     def test_from_args_creates_stitcher(self) -> None:
         """from_args builds a stitcher; metadata-dir defaults to parent."""
@@ -330,6 +339,97 @@ class TestBergamoTiffStitcher(unittest.TestCase):
         self.assertIn(
             "spontpost_00001.tif", result["spontpost"]["tiff_files"][0]
         )
+
+
+#: A 10-row frame holding two 4-row planes around a 2-row gap.
+_LAYOUT = FrameLayout(
+    frame_height=10,
+    frame_width=3,
+    strips=(PlaneStrip("plane_0", 0, 4), PlaneStrip("plane_1", 6, 10)),
+)
+
+
+class TestFrameLayoutConversion(unittest.TestCase):
+    """Frames holding several planes are split into one HDF5 per plane."""
+
+    def setUp(self) -> None:
+        """Write two headerless tiff files of one epoch."""
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.input_dir = root / "pophys"
+        self.output_dir = root / "results"
+        self.input_dir.mkdir()
+        self.output_dir.mkdir()
+        rng = np.random.default_rng(0)
+        self.movies = []
+        for number, n_frames in ((1, 5), (2, 3)):
+            movie = rng.integers(-100, 100, (n_frames, 10, 3), dtype=np.int16)
+            tifffile.imwrite(
+                self.input_dir / f"spont_{number:05d}.tif",
+                movie,
+                bigtiff=True,
+                photometric="minisblack",
+                metadata=None,
+            )
+            self.movies.append(movie)
+
+    def stitcher(self, layout: FrameLayout = _LAYOUT) -> BergamoTiffStitcher:
+        """A stitcher over the written files with the given layout.
+
+        Parameters
+        ----------
+        layout : FrameLayout, optional
+            Frame layout stated by the metadata.
+
+        Returns
+        -------
+        BergamoTiffStitcher
+            The stitcher.
+        """
+        metadata = ConverterMetadata(
+            instrument_id=None,
+            fov_ids=tuple(s.fov_id for s in layout.strips),
+            epoch_stems=("spont",),
+            frame_layout=layout,
+        )
+        return BergamoTiffStitcher(
+            _make_settings(self.input_dir, self.output_dir), metadata
+        )
+
+    @patch.object(bergamo_stitcher, "_CHUNK_FRAMES", 2)
+    def test_each_plane_holds_its_rows(self) -> None:
+        """Every frame's strip rows land in that plane's file, in order."""
+        paths = self.stitcher().run_converter()
+        self.assertEqual(
+            paths,
+            tuple(
+                self.output_dir / fov / f"{fov}.h5"
+                for fov in ("plane_0", "plane_1")
+            ),
+        )
+        movie = np.concatenate(self.movies)
+        for path, rows in zip(paths, (slice(0, 4), slice(6, 10))):
+            with h5py.File(path, "r") as f:
+                np.testing.assert_array_equal(f["data"][()], movie[:, rows])
+                trials = json.loads(f["trial_locations"][0])
+                epochs = json.loads(f["epoch_locations"][0])
+                header = json.loads(f["metadata"][0])
+            self.assertEqual(
+                trials,
+                {"spont_00001.tif": [0, 4], "spont_00002.tif": [5, 7]},
+            )
+            self.assertEqual(epochs, {"spont": [0, 7]})
+            self.assertEqual(header, {"spont": ""})
+
+    def test_frames_must_match_the_layout(self) -> None:
+        """A file whose frames differ from the stated size fails."""
+        layout = FrameLayout(
+            frame_height=12, frame_width=3, strips=_LAYOUT.strips
+        )
+        with self.assertRaises(ValueError) as cm:
+            self.stitcher(layout).run_converter()
+        self.assertIn("expected (12, 3)", str(cm.exception))
 
 
 if __name__ == "__main__":
