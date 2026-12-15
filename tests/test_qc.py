@@ -188,7 +188,7 @@ class TestBuildQualityControl(unittest.TestCase):
         """default_grouping (required in v2.8) is populated."""
         qc = build_quality_control(_sample_metrics())
         self.assertTrue(qc.default_grouping)
-        self.assertIn("evaluation", qc.default_grouping)
+        self.assertEqual(qc.default_grouping, ["type", "evaluation"])
 
     def test_round_trips_through_json(self) -> None:
         """QualityControl survives a full JSON round-trip + validation."""
