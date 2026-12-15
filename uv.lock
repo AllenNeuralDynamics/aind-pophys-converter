@@ -112,7 +112,7 @@ requires-dist = [
     { name = "aind-data-schema-models", specifier = "==6.2.0" },
     { name = "aind-ophys-utils", specifier = "==0.0.8" },
     { name = "aind-pophys-converter", extras = ["full"], marker = "extra == 'dev'" },
-    { name = "aind-pophys-metadata", git = "https://github.com/AllenNeuralDynamics/aind-pophys-metadata.git?rev=v0.5.0" },
+    { name = "aind-pophys-metadata", git = "https://github.com/AllenNeuralDynamics/aind-pophys-metadata.git?rev=01172b306369d2581c4d73d3f5b72439ed71ac6c" },
     { name = "black", marker = "extra == 'dev'" },
     { name = "coverage", marker = "extra == 'dev'" },
     { name = "flake8", marker = "extra == 'dev'" },
@@ -136,8 +136,8 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "aind-pophys-metadata"
-version = "0.5.0"
-source = { git = "https://github.com/AllenNeuralDynamics/aind-pophys-metadata.git?rev=v0.5.0#4c8574745435ae0b257c5c1cceca3b1a81658a91" }
+version = "0.4.1"
+source = { git = "https://github.com/AllenNeuralDynamics/aind-pophys-metadata.git?rev=01172b306369d2581c4d73d3f5b72439ed71ac6c#01172b306369d2581c4d73d3f5b72439ed71ac6c" }
 dependencies = [
     { name = "aind-data-schema" },
     { name = "aind-data-schema-models" },

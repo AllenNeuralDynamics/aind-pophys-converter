@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from aind_data_schema.components.identifiers import Code
-from aind_pophys_metadata import CoreMetadata
+from aind_pophys_metadata import CoreMetadata, FrameLayout
 from aind_pophys_metadata import processing as shared_processing
 
 # ---------------------------------------------------------------------------
@@ -88,6 +88,9 @@ class ConverterMetadata:
     raw_format : str or None
         Raw movie layout (``aind_pophys_metadata.RAW_FORMATS``); picks the
         conversion route. ``None`` when neither stated nor derivable.
+    frame_layout : FrameLayout or None
+        Rows of each raw frame that hold each plane, when one frame holds
+        several; ``None`` when every frame is one plane.
     """
 
     instrument_id: Optional[str]
@@ -98,6 +101,7 @@ class ConverterMetadata:
     subject_id: Optional[str] = None
     epoch_stems: Tuple[str, ...] = ()
     raw_format: Optional[str] = None
+    frame_layout: Optional[FrameLayout] = None
 
 
 # ---------------------------------------------------------------------------
@@ -130,8 +134,9 @@ def load_converter_metadata(input_dir: Path) -> ConverterMetadata:
         If no core metadata file is found.
     ValueError
         If both v1 and v2 core files are present (ambiguous input), if a
-        stated ``raw_format`` is not recognised, or if the input lacks a
-        field the full pipeline requires.
+        stated ``raw_format`` is not recognised, if a stated
+        ``frame_layout`` is invalid, or if the input lacks a field the full
+        pipeline requires.
     """
     core = CoreMetadata.load(input_dir)
     _require_pipeline_fields(core)
@@ -152,6 +157,7 @@ def load_converter_metadata(input_dir: Path) -> ConverterMetadata:
         subject_id=core.get_subject_id(),
         epoch_stems=_epoch_stems_by_start_time(core),
         raw_format=core.get_raw_format(),
+        frame_layout=core.get_frame_layout(),
     )
 
 

@@ -52,25 +52,28 @@ All parameters can also be set as environment variables (e.g. `INPUT_DIR=/data/.
 The top-level `job.run()` reads metadata from the input directory, then dispatches to one of two
 paths based on the raw format.
 
-### Bergamo (single-plane)
+### TIFF stack (Bergamo and external data)
 
 **Trigger:** `metadata.raw_format == "tiff_stack"`
 
-The Bergamo microscope produces a directory of per-epoch TIFF files under
-`pophys/`. `BergamoTiffStitcher.run_converter()`:
+The input is a directory of per-epoch TIFF files under `pophys/`.
+`BergamoTiffStitcher.run_converter()`:
 
-1. Derives the output filename from the first canonical FOV id
-   (`metadata.fov_ids[0]`, e.g. `plane_0` for a single-plane session).
+1. Names one output per plane by its canonical FOV id (`metadata.fov_ids`,
+   e.g. `plane_0` for a single-plane session). Without a `frame_layout` the
+   input must hold one plane, which takes whole frames; with one, each plane
+   takes its strip of rows from every frame.
 2. Resolves stimulus epochs to their TIFF files. Epoch membership and order
    come from the acquisition metadata (`metadata.epoch_stems`, ordered by
    `stimulus_start_time`); a `*.tif` glob under `pophys/`, grouped by stem
    and sorted numerically, supplies each epoch's files. Files whose stem matches no
    stimulus epoch names — (stacks) — are ignored, and a
    missing epoch or a missing epoch file raises.
-3. Reads each TIFF with `ScanImageTiffReader`, caching frames incrementally
-   into a single HDF5 file, in acquisition order.
+3. Reads each TIFF once with `ScanImageTiffReader`, 100 frames at a time, and
+   appends each plane's rows to that plane's HDF5 file, in acquisition order.
+   Files without a ScanImage header read the same way, with an empty header.
 4. Writes epoch location, trial location, epoch filename, and ScanImage header
-   metadata as datasets in the same HDF5.
+   metadata as datasets in every plane's HDF5.
 
 Output: `<output_dir>/<fov_id>/<fov_id>.h5`, `processing.json`
 
@@ -118,9 +121,10 @@ splitting and writes only stub `.txt` pointer files.
   args and environment variables. Also what the Code Ocean app panel is
   generated from.
 
-- **`bergamo_stitcher.py`** — the single-plane path. `BergamoTiffStitcher`
+- **`bergamo_stitcher.py`** — the TIFF stack path. `BergamoTiffStitcher`
   resolves the metadata's stimulus epochs to their TIFFs and streams them into
-  one HDF5 in acquisition order; `BaseStitcher` holds the shared HDF5 writers.
+  one HDF5 per plane in acquisition order; `BaseStitcher` holds the shared
+  HDF5 writers.
 
 - **`mesoscope_splitter.py`** — the multi-plane path. `TiffSplitterCLI` iterates
   the imaging planes and dispatches to the splitters in `tiff_splitters`, plus
